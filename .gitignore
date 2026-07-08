@@ -41,3 +41,7 @@ package-lock.json
 *.swo
 
 live_feed_license_plate_detection.ipynb
+
+# Recorded footage / device output — runtime data, not source
+recordings/
+old_recordings/
