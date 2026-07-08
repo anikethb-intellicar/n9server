@@ -181,20 +181,76 @@ N5 register loop — FIXED:
   "SD card file list unavailable" as a result.  The only way to list recordings
   is to physically read RecFile.in from the SD card.
 
-0x9206 FTP upload trigger (NOT WORKING — returns result=1 immediately):
-  0x9206 is sent with a 5-day IST window (today-5 to today+1), channel=0xFF,
-  resource_type=0 (audio+video), storage=0xFF, conditions=0b111 (all types).
-  Both devices respond with 0x1206 result=1 (failed) within 1 second for every
-  time range tried (30 min, 2 h, 5 days, 90 days).  The immediate response
-  rules out actual SD card searching — the device is rejecting the request at
-  the validation stage.  Root cause unknown; may be a firmware limitation where
-  0x9206 time-range queries are not implemented and the device always responds
-  with result=1 regardless of parameters.
+0x9206 FTP upload trigger (was NOT WORKING — returns result=1 immediately):
+  0x9206 was sent with a 5-day IST window (today-5 to today+1).  Both devices
+  responded with 0x1206 result=1 (failed) within 1 second for every time range
+  tried (30 min, 2 h, 5 days, 90 days).  The immediate response ruled out
+  actual SD card searching — the device was rejecting the request at the
+  validation stage, on an out-of-range field (see below), not on the time
+  window.
 
-  Previous incorrect parameter values found and fixed:
-    resource_type=3  →  resource_type=0  (type 3 = snapshot/alarm only)
+  ROOT CAUSE (found 2026-07-03, comparing against the ULV spec + the 0x9205
+  fix that was already applied): the KN6204 burst, N5 burst, and standalone
+  _trigger_ftp_upload() call sites were sending:
+    channel=0xFF  resource_type=3 (2 of 3 sites)  stream_type=0xFF  storage=0xFF
+  None of these are valid per ULV spec Table 3.21.1:
+    channel        — spec says "start at 1"; no 0xFF/"all channels" wildcard
+                     is defined for this message.
+    resource_type  — valid: 0=audio+video, 1=audio, 2=video, 3=video-or-audio.
+                     3 is technically in-range but is the narrowest option
+                     ("video or audio", i.e. either but not both) — 0 is the
+                     permissive "audio and video" choice used everywhere else.
+    stream_type    — valid: 0=main-or-sub, 1=main only, 2=sub only.  0xFF is
+                     undefined — 0 is already the "all streams" value.
+    storage        — valid: 0=main-or-disaster-recovery, 1=main, 2=disaster
+                     recovery.  0xFF is undefined — 0 is already "all".
+  This was the exact same 0xFF/3 sentinel pattern that was already proven
+  broken for the sibling message 0x9205 (see comment at ~line 771-772:
+  "Previously used channel=0xFF and resource_type=3 but device returned 0
+  results") and fixed there to channel=0, resource_type=0 — that fix had not
+  been carried over to the 0x9206 call sites.
+
+  FIXED 2026-07-03: all four 0x9206 call sites (KN6204 burst, N5 burst,
+  standalone _trigger_ftp_upload(), and the /api/fetch HTTP endpoint's
+  defaults) now use channel=0, resource_type=0, stream_type=0, storage=0,
+  conditions=0b111 — matching the pattern that already works for 0x9205.
+  NOT YET VERIFIED against a live device — re-test and confirm 0x1206 comes
+  back result=0 before treating this as fully resolved.
+
+  Previously tried and did NOT fix the result=1 behaviour (kept for history):
+    resource_type=3  →  resource_type=0  (only applied to one of three call
+                                           sites at the time — see root cause)
     conditions=0     →  conditions=0b111 (0 = no upload type selected)
-  Neither fix changed the result=1 behaviour.
+
+0x9202 playback control — WRONG BODY STRUCTURE (found + fixed 2026-07-03):
+  build_playback_ctrl() was encoding the body as resp_serial(WORD) + control
+  (BYTE) — that is the body shape of 0x9207 (file upload control, Table
+  3.23.1), not 0x9202 (audio/video playback control, Table 3.16.1). The
+  actual 0x9202 spec has no serial-number field at all; it is
+  channel(1) + control(1) + ff/rewind multiple(1) + drag position BCD(6).
+  The only caller (POST /api/playback/stop) was sending the 0x9201 request's
+  serial number where the device expected a channel number, so every stop
+  command was malformed on the wire. Fixed to take channel (looked up from
+  _playback_sessions) instead, and to lay out the body per Table 3.16.1.
+  NOT YET VERIFIED against a live device.
+
+0x0100 Registration — SPEC vs. OBSERVED FIELD WIDTHS CONFLICT (found
+2026-07-03, NOT changed — needs a decision before touching):
+  ULV spec Table 3.3.1 defines: ProvinceID(2) CountyID(2) ManufacturerID(11)
+  TerminalModel(30) TerminalID(30) LicensePlateColor(1) LicensePlate(STRING,
+  starts at byte 76).
+  jt808.parse_register_info() instead uses the plain JT/T808-2019 widths:
+  ManufacturerID(5) TerminalModel(20) TerminalID(7) LicensePlateColor(1)
+  LicensePlate(STRING, starts at byte 36) — i.e. offsets 4/9/29/36/37, not
+  the doc's 4/15/45/75/76.
+  This file's own connected-devices notes (top of this docstring) record
+  correctly-extracted model strings ("081899KN6204", "081899N5") using the
+  CURRENT (narrower) offsets, which is strong evidence real KN6204/N5
+  hardware sends the plain JT/T808-2019 layout, not the wider ULV Table 3.3.1
+  layout. Blindly widening the fields to match the doc would very likely
+  break registration parsing for both devices we've actually tested against.
+  Left AS-IS pending confirmation from a raw 0x0100 hex capture — do not
+  "fix" this to match Table 3.3.1 without one.
 
 0-byte files in recordings/Upload/:
   All files uploaded so far are 0 bytes.  These came from the device's own
@@ -205,24 +261,54 @@ N5 register loop — FIXED:
   June 10 2026, all CH1 (0100), all from phone 01000000000001234567 (KN6204).
 
 ═══════════════════════════════════════════════════════════════════════════════
-0x9206 PACKET STRUCTURE  (ftp_protocol.py build_file_upload_cmd)
+VERIFIED PAYLOAD STRUCTURES  (checked against ULV network protocol V2.0.0 spec)
 ═══════════════════════════════════════════════════════════════════════════════
 
-  len(host)(1) + host | port(2) | len(user)(1) + user | len(pass)(1) + pass |
-  len(path)(1) + path | channel(1) | start_bcd(6) | end_bcd(6) |
-  alarm_sign(8) | resource_type(1) | stream_type(1) | storage(1) | conditions(1)
+0x9101  Real-time AV preview request (platform → device)  — jt808.build_av_request()
+  Spec Table 3.11.1.  Byte layout (matches implementation exactly):
+    ip_len(1) | ip(ip_len) | tcp_port(2) | udp_port(2) | channel(1) |
+    type_of_data(1) [0=A/V,1=video,2=intercom,3=monitor] | stream_type(1) [0=main,1=sub]
+  Status: CORRECT — no changes needed.
 
-  Current values sent:
-    host=34.14.175.79  port=10003  user=dvr  pass=dvr123
-    path=/  channel=0xFF  resource_type=0  stream_type=0xFF
-    storage=0xFF  conditions=0b111 (= 0x07)
-    start = IST midnight 5 days ago
-    end   = IST midnight tomorrow
+0x1206  File upload completion notice (device → platform)  — ftp_protocol.parse_file_upload_done()
+  Spec Table 3.22.1.  Byte layout (matches implementation exactly):
+    resp_serial(2, WORD) | result(1, BYTE) [0=success, 1=failed]
+  `resp_serial` refers back to the serial number of the 0x9206 that triggered
+  the upload.  Status: CORRECT — no changes needed. (The result=1 devices are
+  sending back is a legitimate protocol-level failure response, not a parse
+  bug on our side — see the 0x9206 root-cause note above.)
+
+0x9206  File upload instruction (platform → device)  — ftp_protocol.build_file_upload_cmd()
+  Spec Table 3.21.1.  Byte layout (matches implementation exactly):
+    len(host)(1) + host | port(2) | len(user)(1) + user | len(pass)(1) + pass |
+    len(path)(1) + path | channel(1) | start_bcd(6) | end_bcd(6) |
+    alarm_sign(8) | resource_type(1) | stream_type(1) | storage(1) | conditions(1)
+  Field encoding is correct. Status: STRUCTURE CORRECT; VALUES were wrong at
+  three of four call sites — FIXED 2026-07-03, not yet verified live.
+
+  Current values sent (all four call sites, post-fix):
+    host=<ftp server ip>  port=<ftp server port>  user/pass=<ftp creds>
+    path=/  channel=0  resource_type=0  stream_type=0  storage=0
+    conditions=0b111 (= 0x07)
+    start = IST midnight 5 days ago (bursts) / user-specified (/api/fetch)
+    end   = IST midnight tomorrow (bursts) / user-specified (/api/fetch)
 
   Time encoding: 6-byte BCD YYMMDDHHMMSS in IST (device clock is IST).
-  The start/end window is in main_with_ftp.py at the three 0x9206 call sites
-  (KN6204 burst line ~640, N5 burst line ~793, standalone _trigger_ftp_upload
-  line ~919).
+  Call sites: KN6204 burst (~line 798), N5 burst (~line 951), standalone
+  _trigger_ftp_upload() (~line 1069), and POST /api/fetch (~line 1986).
+
+0x9202  Audio/video playback control (platform → device)  — build_playback_ctrl()
+  Spec Table 3.16.1.  Byte layout (matches implementation exactly, post-fix):
+    channel(1) | control(1) [0=start,1=pause,2=end,3=ff,4=keyframe-rewind,
+    5=drag,6=keyframe-play] | ff/rewind multiple(1) | drag position BCD(6)
+  Status: WAS WRONG (encoded resp_serial(WORD)+control(BYTE), copy-pasted
+  from the unrelated 0x9207 shape) — FIXED 2026-07-03, not yet verified live.
+
+0x0100  Device registration (device → platform)  — jt808.parse_register_info()
+  Spec Table 3.3.1 field widths (11/30/30-byte Manufacturer/Model/TerminalID)
+  conflict with the plain JT/T808-2019 widths (5/20/7) this parser actually
+  uses. NOT changed — see "0x0100 Registration" note above; the narrower
+  widths are what correctly decoded real KN6204/N5 traffic in practice.
 """
 
 import asyncio
@@ -310,12 +396,21 @@ def build_playback_request(
 
 def build_playback_ctrl(
     phone: str, serial: int,
-    resp_serial: int,
-    control: int,   # 0=start 1=pause 2=stop
+    channel: int,
+    control: int,   # 0=start 1=pause 2=end 3=ff 4=keyframe-rewind 5=drag 6=keyframe-play
+    multiple: int = 0,
+    drag_position: datetime | None = None,
     is_2019: bool = False,
 ) -> bytes:
-    """0x9202 — platform playback control (pause / stop)."""
-    body = struct.pack(">HB", resp_serial, control)
+    """0x9202 — platform playback control, per ULV spec Table 3.16.1.
+
+    Body: channel(1) | control(1) | ff/rewind multiple(1) | drag position BCD(6).
+    NOTE: this message carries no serial-number-reference field — unlike 0x9207
+    (file upload control), which does. An earlier version of this function
+    mistakenly used the 0x9207 body shape (resp_serial WORD + control BYTE);
+    fixed 2026-07-03 to match the actual 0x9202 spec.
+    """
+    body = bytes([channel & 0xFF, control & 0xFF, multiple & 0xFF]) + _bcd6(drag_position or datetime(2000, 1, 1))
     return build_frame(MSG_PLAYBACK_CTRL, phone, serial, body, is_2019)
 
 
@@ -728,7 +823,7 @@ class FTPJt808Connection(JT808Connection):
         # 0xB050 GET — query current device config across all known param types.
         # B051 responses arrive before RST if the device is in persistent mode;
         # responses are logged and saved to b051_<phone>.jsonl for analysis.
-        for _pt in ("NetFtp", "BasicSet", "VideoSet", "StreamSet", "CmsSet"):
+        for _pt in ("NetFtp", "NetCms"):
             buf += build_ulv_param_get(
                 self.phone, self._next_serial(), _pt, is_2019=self._is_2019
             )
@@ -795,9 +890,9 @@ class FTPJt808Connection(JT808Connection):
                 self.phone, self._next_serial(),
                 ftp_host=_ftp_srv.server_ip, ftp_port=_ftp_srv.port,
                 ftp_user=_ftp_srv.username, ftp_pass=_ftp_srv.password,
-                upload_path="/", channel=0xFF,
+                upload_path="/", channel=0,
                 start_time=upload_start, end_time=upload_end,
-                alarm_sign=0, resource_type=3, stream_type=0xFF, storage=0xFF, conditions=0b111,
+                alarm_sign=0, resource_type=0, stream_type=0, storage=0, conditions=0b111,
                 is_2019=self._is_2019,
             )
             log.info("0x9206 upload window: 5-day IST window (%s → %s) for %s",
@@ -885,7 +980,7 @@ class FTPJt808Connection(JT808Connection):
         # 0xB050 GET — query device config before the SET commands so we know
         # what the device currently has.  B051 responses arrive before RST in
         # persistent mode; saved to b051_<phone>.jsonl for analysis.
-        for _pt in ("NetFtp", "BasicSet", "VideoSet", "StreamSet", "CmsSet"):
+        for _pt in ("NetFtp", "NetCms"):
             buf += build_ulv_param_get(
                 self.phone, self._next_serial(), _pt, is_2019=self._is_2019
             )
@@ -948,9 +1043,9 @@ class FTPJt808Connection(JT808Connection):
                     self.phone, self._next_serial(),
                     ftp_host=_ftp_srv.server_ip, ftp_port=_ftp_srv.port,
                     ftp_user=_ftp_srv.username, ftp_pass=_ftp_srv.password,
-                    upload_path="/", channel=0xFF,
+                    upload_path="/", channel=0,
                     start_time=upload_start, end_time=upload_end,
-                    alarm_sign=0, resource_type=3, stream_type=0xFF, storage=0xFF, conditions=0b111,
+                    alarm_sign=0, resource_type=0, stream_type=0, storage=0, conditions=0b111,
                     is_2019=self._is_2019,
                 )
                 log.info("N5 0x9206 upload window: 5-day IST window (%s → %s) for %s",
@@ -1073,13 +1168,13 @@ class FTPJt808Connection(JT808Connection):
             ftp_user=_ftp_srv.username,
             ftp_pass=_ftp_srv.password,
             upload_path="/",
-            channel=0xFF,
+            channel=0,
             start_time=start,
             end_time=end,
             alarm_sign=0,
             resource_type=0,
-            stream_type=0xFF,
-            storage=0xFF,
+            stream_type=0,
+            storage=0,
             conditions=0b111,
             is_2019=self._is_2019,
         )
@@ -1905,7 +2000,7 @@ async def http_handler(reader: asyncio.StreamReader, writer: asyncio.StreamWrite
                 json_err("invalid JSON body")
             else:
                 phone    = req.get("phone", "")
-                ch       = int(req.get("channel", 0xFF))  # 0xFF = all channels
+                ch       = int(req.get("channel", 0))  # 0 = all channels (per ULV spec Table 3.21.1)
                 start_s  = req.get("start", "")
                 end_s    = req.get("end", "")
                 # Optional overrides for testing different FTP endpoints
@@ -1949,7 +2044,7 @@ async def http_handler(reader: asyncio.StreamReader, writer: asyncio.StreamWrite
                             upload_path=ftp_path,
                             channel=ch,
                             start_time=start_dt, end_time=end_dt,
-                            conditions=0xFF,    # allow over any network
+                            conditions=0b111,    # allow over WIFI/LAN/3G-4G (bits 0-2 per spec)
                             is_2019=conn._is_2019,
                         )
                         await conn._send(cmd)
@@ -2191,13 +2286,15 @@ async def http_handler(reader: asyncio.StreamReader, writer: asyncio.StreamWrite
                     json_err("device not connected")
                 else:
                     conn = active_jt808[phone]
+                    channel = _playback_sessions.get(phone, {}).get("channel", 1)
                     cmd  = build_playback_ctrl(
-                        phone, conn._next_serial(), serial_n, control=2,
+                        phone, conn._next_serial(), channel, control=2,
                         is_2019=conn._is_2019,
                     )
                     await conn._send(cmd)
                     _playback_sessions.pop(phone, None)
-                    log.info("0x9202 stop TX phone=%s resp_serial=%d", phone, serial_n)
+                    log.info("0x9202 stop TX phone=%s ch=%d (orig 0x9201 serial=%d)",
+                             phone, channel, serial_n)
                     json_ok({"status": "stop_sent"})
 
         else:

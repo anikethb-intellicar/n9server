@@ -250,6 +250,7 @@ class JT808Connection:
         resp = build_register_resp(self.phone, hdr.serial,
                                    result=RESULT_SUCCESS,
                                    auth_code=auth_code,
+                                   serial=self._next_serial(),
                                    is_2019=self._is_2019)
         await self._send(resp)
 
