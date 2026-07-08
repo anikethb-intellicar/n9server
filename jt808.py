@@ -178,13 +178,13 @@ def parse_frame(raw: bytes) -> Optional[JT808Message]:
     msg_id     = struct.unpack_from(">H", payload, 0)[0]
     body_props = struct.unpack_from(">H", payload, 2)[0]
 
-    # JT808-2019: body_props bit 14 set → 10-byte phone + 1-byte version (17-byte header)
+    # JT808-2019: body_props bit 14 set → 1-byte version + 10-byte phone (17-byte header)
     # JT808-2013: 6-byte phone (12-byte header)
     is_2019 = bool(body_props & 0x4000)
     if is_2019:
         if len(payload) < 17:
             return None
-        phone      = payload[4:14].hex()
+        phone      = payload[5:15].hex()
         serial     = struct.unpack_from(">H", payload, 15)[0]
         body_start = 17
     else:
@@ -220,8 +220,8 @@ def build_frame(msg_id: int, phone_hex: str, serial: int, body: bytes,
         phone_bytes = bytes.fromhex(phone_hex.zfill(20))
         body_props  = (len(body) & 0x03FF) | 0x4000
         header      = (struct.pack(">HH", msg_id, body_props)
+                       + b'\x01'               # version byte — every device observed declares v1
                        + phone_bytes
-                       + b'\x02'               # version byte — match camera's version
                        + struct.pack(">H", serial))
     else:
         phone_bytes = bytes.fromhex(phone_hex.zfill(12))
@@ -245,14 +245,29 @@ def build_general_resp(phone: str, resp_serial: int, resp_msg_id: int,
     return build_frame(MSG_GENERAL_RESP, phone, serial, body, is_2019=is_2019)
 
 
-def build_register_resp(phone: str, serial: int,
+def build_register_resp(phone: str, resp_serial: int,
                         result: int = RESULT_SUCCESS,
                         auth_code: str = "",
+                        serial: int = 0,
                         is_2019: bool = False) -> bytes:
-    """0x8100 Registration response."""
+    """0x8100 Registration response.
+
+    `resp_serial` is the body's "corresponding device message serial number"
+    field (Table 3.3.2) — it must echo the device's incoming 0x0100 serial.
+    `serial` is the platform's own outer envelope serial (Table 2.2.2), which
+    must increment on every message the platform sends. This used to be
+    hardcoded to 0 on every call, so every 0x8100 the platform ever sent to a
+    given device had an identical outer envelope serial — if the device
+    deduplicates incoming platform frames by (msg_id, serial), every
+    registration response after the very first one for a connection would
+    look like a stale retransmit and get silently dropped, explaining an
+    observed register-loop where devices kept re-sending 0x0100 and never
+    proceeding to 0x0102 Auth. Fixed 2026-07-03 to take a real serial like
+    every other response builder in this file already does.
+    """
     auth_bytes = auth_code.encode("ascii")
-    body = struct.pack(">HB", serial, result) + auth_bytes
-    return build_frame(MSG_REGISTER_RESP, phone, 0, body, is_2019=is_2019)
+    body = struct.pack(">HB", resp_serial, result) + auth_bytes
+    return build_frame(MSG_REGISTER_RESP, phone, serial, body, is_2019=is_2019)
 
 
 def build_query_all_params(phone: str, serial: int, is_2019: bool = False) -> bytes:

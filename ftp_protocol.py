@@ -11,12 +11,15 @@ Message IDs:
   0xB051  device → platform   ULV parameter response
 """
 
+import logging
 import struct
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Optional
 
 from jt808 import build_frame
+
+log = logging.getLogger("ftp_proto")
 
 
 # ── Message IDs ───────────────────────────────────────────────────────────────
@@ -152,6 +155,14 @@ def build_file_upload_cmd(
             storage & 0xFF,
             conditions & 0xFF,
         )
+    )
+    log.info(
+        "0x9206 TX phone=%s serial=%d ftp=%s:%d user=%s pass=%s path=%s "
+        "channel=%d start=%s end=%s alarm_sign=%d resource_type=%d "
+        "stream_type=%d storage=%d conditions=0x%02X",
+        phone, serial, ftp_host, ftp_port, ftp_user, ftp_pass, upload_path,
+        channel & 0xFF, start_time, end_time, alarm_sign,
+        resource_type & 0xFF, stream_type & 0xFF, storage & 0xFF, conditions & 0xFF,
     )
     return build_frame(MSG_FILE_UPLOAD_CMD, phone, serial, body, is_2019)
 

@@ -181,20 +181,26 @@ N5 register loop — FIXED:
   "SD card file list unavailable" as a result.  The only way to list recordings
   is to physically read RecFile.in from the SD card.
 
-0x9206 FTP upload trigger (NOT WORKING — returns result=1 immediately):
-  0x9206 is sent with a 5-day IST window (today-5 to today+1), channel=0xFF,
-  resource_type=0 (audio+video), storage=0xFF, conditions=0b111 (all types).
-  Both devices respond with 0x1206 result=1 (failed) within 1 second for every
-  time range tried (30 min, 2 h, 5 days, 90 days).  The immediate response
-  rules out actual SD card searching — the device is rejecting the request at
-  the validation stage.  Root cause unknown; may be a firmware limitation where
-  0x9206 time-range queries are not implemented and the device always responds
-  with result=1 regardless of parameters.
+0x9206 FTP upload trigger (WAS NOT WORKING — returned result=1 immediately):
+  0x9206 was sent with channel=0xFF, stream_type=0xFF, storage=0xFF,
+  conditions=0b111/0xFF depending on call site.  Both devices responded with
+  0x1206 result=1 (failed) within 1 second for every time range tried, or (in
+  the manual /api/fetch path) never responded at all before the connection
+  dropped.  The immediate/instant rejection pointed at parameter validation
+  failure rather than an empty SD card search.
 
-  Previous incorrect parameter values found and fixed:
-    resource_type=3  →  resource_type=0  (type 3 = snapshot/alarm only)
-    conditions=0     →  conditions=0b111 (0 = no upload type selected)
-  Neither fix changed the result=1 behaviour.
+  Root cause found 2026-07-03: cross-checked against the ULV protocol PDF
+  (Table 3.21.1).  channel is documented as "start at 1" with NO wildcard
+  value defined; stream_type and storage are enums restricted to {0,1,2}.
+  0xFF is out of range for all three and is almost certainly rejected by
+  firmware bounds-checking before any SD card search happens.  This mirrors
+  a bug already found and fixed on the sibling command 0x9205 in this same
+  file (channel 0xFF → 0), which was never propagated to 0x9206.
+
+  Fix applied: channel=0xFF → 0, stream_type=0xFF → 0, storage=0xFF → 0,
+  conditions standardized to 0x07 (only bits 0-2 are defined by the spec)
+  across all three burst call sites and the /api/fetch HTTP handler.
+  Status: fix applied, live re-verification against real hardware pending.
 
 0-byte files in recordings/Upload/:
   All files uploaded so far are 0 bytes.  These came from the device's own
@@ -212,10 +218,10 @@ N5 register loop — FIXED:
   len(path)(1) + path | channel(1) | start_bcd(6) | end_bcd(6) |
   alarm_sign(8) | resource_type(1) | stream_type(1) | storage(1) | conditions(1)
 
-  Current values sent:
+  Current values sent (fixed 2026-07-03, see status note above):
     host=34.14.175.79  port=10003  user=dvr  pass=dvr123
-    path=/  channel=0xFF  resource_type=0  stream_type=0xFF
-    storage=0xFF  conditions=0b111 (= 0x07)
+    path=/  channel=0  resource_type=0-3 (varies by call site)  stream_type=0
+    storage=0  conditions=0x07
     start = IST midnight 5 days ago
     end   = IST midnight tomorrow
 
@@ -226,6 +232,7 @@ N5 register loop — FIXED:
 """
 
 import asyncio
+import glob
 import json
 import logging
 import argparse
@@ -255,6 +262,7 @@ from jt808 import (
     RESULT_SUCCESS, RESULT_FAILURE, RESULT_NOT_SUPPORTED,
 )
 from ftp_server import FTPServer
+import recorder as _recorder
 from ftp_protocol import (
     MSG_QUERY_AV_RESOURCE, MSG_AV_RESOURCE_LIST,
     MSG_FILE_UPLOAD_CMD, MSG_FILE_UPLOAD_DONE, MSG_FILE_UPLOAD_CTRL,
@@ -273,6 +281,73 @@ MSG_PLAYBACK_CTRL = 0x9202
 
 # phone → {serial, channel}  for stopping active playback sessions
 _playback_sessions: dict = {}
+
+
+async def _playback_retry_and_finalize(phone: str, channel: int,
+                                        start_dt: datetime, end_dt: datetime,
+                                        deadline: float):
+    """Keep re-issuing 0x9201 for (phone, channel) until `deadline` (monotonic).
+
+    This device's JT1078 connections churn every ~1-2s, so a single 0x9201 send
+    rarely survives long enough to deliver a full clip. Re-sending periodically
+    while playback isolation is active (burst live-view requests suppressed)
+    lets the RawChannelRecorder accumulate frames from the historical window
+    across multiple short-lived connections into one continuous file. Once the
+    window closes, the channel's recorder is stopped so ffmpeg finalizes the
+    segment and the resulting MP4 becomes playable.
+    """
+    log.info("PLAYBACK_SESSION_START phone=%s ch=%d deadline_in=%.0fs",
+              phone, channel, deadline - time.monotonic())
+    try:
+        attempt = 1
+        while True:
+            await asyncio.sleep(4)
+            if time.monotonic() >= deadline:
+                log.info("PLAYBACK_SESSION deadline reached phone=%s ch=%d", phone, channel)
+                break
+            conn = active_jt808.get(phone)
+            if conn is None:
+                continue
+            attempt += 1
+            try:
+                serial = conn._next_serial()
+                cmd = build_playback_request(
+                    phone=phone, serial=serial,
+                    server_ip=conn.server_ip, tcp_port=conn.jt1078_port, udp_port=0,
+                    channel=channel, start_time=start_dt, end_time=end_dt,
+                    av_type=1, is_2019=conn._is_2019,
+                )
+                await conn._send(cmd)
+                log.info("PLAYBACK_RETRY attempt=%d phone=%s ch=%d %s→%s",
+                         attempt, phone, channel, start_dt, end_dt)
+            except OSError as e:
+                log.debug("PLAYBACK_RETRY send failed attempt=%d phone=%s ch=%d: %s",
+                           attempt, phone, channel, e)
+
+        _playback_isolation.pop((phone, channel), None)
+
+        mgr = device_streams.get(phone)
+        result_path = None
+        if mgr is not None and hasattr(mgr, "_raw") and channel in mgr._raw:
+            rec = mgr._raw[channel]
+            was_recording = rec.is_recording
+            await rec.stop()
+            del mgr._raw[channel]
+            pattern = str(_raw_capture_dir / phone / "*" / f"video_ch{channel}_*.mp4")
+            files = sorted(glob.glob(pattern), key=lambda p: Path(p).stat().st_mtime)
+            result_path = files[-1] if files else None
+            log.info("PLAYBACK_DONE phone=%s ch=%d attempts=%d recorded=%s file=%s",
+                      phone, channel, attempt, was_recording, result_path)
+        else:
+            log.info("PLAYBACK_DONE phone=%s ch=%d attempts=%d — no recorder was active",
+                      phone, channel, attempt)
+
+        sess = _playback_sessions.get(phone)
+        if sess is not None:
+            sess["done"] = True
+            sess["file"] = result_path
+    except Exception:
+        log.exception("PLAYBACK_SESSION crashed phone=%s ch=%d", phone, channel)
 
 
 def _bcd6(dt: datetime) -> bytes:
@@ -319,6 +394,146 @@ def build_playback_ctrl(
     return build_frame(MSG_PLAYBACK_CTRL, phone, serial, body, is_2019)
 
 
+# Auto-capture: how far back / how recent a rolling window to request on every
+# successful auth. Ends a margin before "now" so we don't ask for a segment
+# the device may still be actively writing.
+_AUTO_CAPTURE_LOOKBACK_MIN = 6
+_AUTO_CAPTURE_MARGIN_MIN = 1
+
+
+def build_auto_capture_cmd(phone: str, serial: int, channel: int,
+                            server_ip: str, jt1078_port: int,
+                            is_2019: bool = False) -> bytes:
+    """0x9201 — opportunistic 'grab the last few minutes' request sent on every
+    auth (see _kn6204_auth_burst / _n5_stream_burst).
+
+    This device's connections are too short-lived (~1-25s) for one deliberate,
+    long-held pull to reliably work end to end. Instead of fighting for a
+    single perfect window, this chips away at coverage by requesting a small
+    rolling window every single time the device connects, accumulating
+    snippets in recordings/raw_capture/ over many auth cycles. Replaces the
+    2026-07-03 0x9205/0x9206 experiment calls, which never returned a
+    successful (result=0) response on this firmware and were sent on every
+    single connection for no benefit — removed to lighten the burst.
+    """
+    ist_now = datetime.utcnow() + timedelta(hours=5, minutes=30)
+    start = ist_now - timedelta(minutes=_AUTO_CAPTURE_LOOKBACK_MIN)
+    end   = ist_now - timedelta(minutes=_AUTO_CAPTURE_MARGIN_MIN)
+    # Log the exact decoded window here (not just "last 6m") — previously only
+    # the manual /api/playback/start path logged resolved start/end times, so
+    # matching an auto-capture/live-trigger file back to its request required
+    # hand-decoding the BCD timestamp bytes out of the raw TX hex every time.
+    log.info("0x9201 TX (auto) phone=%s serial=%d ch=%d %s→%s",
+              phone, serial, channel, start, end)
+    return build_playback_request(
+        phone=phone, serial=serial,
+        server_ip=server_ip, tcp_port=jt1078_port, udp_port=0,
+        channel=channel, start_time=start, end_time=end,
+        av_type=1, is_2019=is_2019,
+    )
+
+
+# phone -> next channel to auto-capture. Dialed back from "all channels every
+# burst" (which competed with live-view connections for the same channels and
+# worsened connection churn) to one channel per auth cycle, rotating — still
+# covers every channel over time, just spread out instead of concentrated.
+_auto_capture_rr: dict = {}
+
+# phone -> channels confirmed to have no camera attached (permanent "Video
+# Loss" on that port) — auto-capture skips these since there's nothing to
+# see, just wasted requests producing empty files. KN6204's ch4 confirmed
+# 2026-07-08: 74 auto-capture attempts that day all landed empty, vs 1-2 real
+# files each for ch1-3, which do have cameras.
+_NO_CAMERA_CHANNELS: dict = {
+    "00000000000123456789": {4},
+}
+
+
+def next_auto_capture_channel(phone: str, num_channels: int) -> int:
+    skip = _NO_CAMERA_CHANNELS.get(phone, set())
+    ch = _auto_capture_rr.get(phone, 1)
+    for _ in range(num_channels):
+        if ch not in skip:
+            break
+        ch = (ch % num_channels) + 1
+    _auto_capture_rr[phone] = (ch % num_channels) + 1
+    return ch
+
+
+# (phone, channel) → monotonic time of last live-triggered auto-capture send
+_live_trigger_last: dict = {}
+_LIVE_TRIGGER_COOLDOWN_S = 20
+
+
+class LiveTriggeredStreamManager(_recorder.RecordingStreamManager):
+    """
+    Extends RecordingStreamManager (which already tees every JT1078 frame to
+    an MP4 recorder — see recorder.patch_get_device_streams). This class
+    additionally reacts the moment ANY channel is (re)claimed by a fresh
+    JT1078 connection: main.py's JT1078Connection.run() calls soft_reset()
+    exactly once, right when a new connection starts carrying data for that
+    channel — i.e. the one moment we KNOW for certain a connection is open
+    right now. Firing the historical-playback request at that instant,
+    instead of on a fixed auth-time schedule, targets the request at a
+    connection already proven to be alive rather than guessing at timing.
+
+    Covers every channel (not just 1) so all of a device's cameras get
+    coverage, not just the first — more total footage retrieved, at the same
+    per-connection reliability. Rate-limited per (phone, channel) since a
+    single reconnect burst re-claims every channel it carries, and channels
+    flap every ~1-2s on this hardware.
+    """
+
+    async def soft_reset(self, channel: int):
+        await super().soft_reset(channel)
+        if channel != 1:
+            # Dialed back: only channel 1 is proven safe to trigger on.
+            # Triggering every channel simultaneously competes with live-view
+            # connections for the same channel and was worsening churn.
+            return
+        now = time.monotonic()
+        key = (self._phone, channel)
+        if now < _playback_isolation.get(key, 0):
+            # A manual/explicit playback session already owns this channel —
+            # see the matching guard in the auto-capture bursts for why firing
+            # another 0x9201 at the same channel here would just evict it.
+            return
+        last = _live_trigger_last.get(key, 0)
+        if now - last < _LIVE_TRIGGER_COOLDOWN_S:
+            return
+        _live_trigger_last[key] = now
+        conn = active_jt808.get(self._phone)
+        if conn is None:
+            return
+        try:
+            cmd = build_auto_capture_cmd(
+                self._phone, conn._next_serial(), channel,
+                server_ip=conn.server_ip, jt1078_port=conn.jt1078_port,
+                is_2019=conn._is_2019,
+            )
+            await conn._send(cmd)
+            log.info("LIVE-TRIGGERED 0x9201 sent for %s ch%d (channel just went live)",
+                      self._phone, channel)
+        except Exception:
+            log.exception("LIVE-TRIGGERED send failed for %s ch%d", self._phone, channel)
+
+
+def patch_get_device_streams_live_triggered(recordings_dir):
+    """Like recorder.patch_get_device_streams(), but uses
+    LiveTriggeredStreamManager so channel-1 connections also trigger an
+    immediate 0x9201 the moment they're proven live."""
+    import main as _main
+
+    def _patched(phone: str):
+        if phone not in _main.device_streams:
+            _main.device_streams[phone] = LiveTriggeredStreamManager(phone, recordings_dir)
+        return _main.device_streams[phone]
+
+    _main.get_device_streams = _patched
+    log.info("Patched get_device_streams → LiveTriggeredStreamManager (dir=%s)", recordings_dir)
+    return _patched
+
+
 # ── Module-level state ────────────────────────────────────────────────────────
 
 # serial → asyncio.Future[AVResourceList]  — resolved when 0x1205 arrives
@@ -332,6 +547,28 @@ _queued_cmds: dict = {}
 
 # serial → {phone, status, done, start, end}
 _upload_status: dict[int, dict] = {}
+
+# serial → {phone, channel}  — temporary map for the 2026-07-03 channel-sweep experiment
+_9205_experiment_map: dict[int, dict] = {}
+
+# (phone, channel) → monotonic deadline. While now < deadline, live-view 0x9101
+# requests for that channel are suppressed so a 0x9201 playback session's frames
+# aren't interleaved with / evicted by the normal live stream.
+_playback_isolation: dict = {}
+
+# Strong references to background playback-retry tasks. asyncio.ensure_future()
+# with a discarded return value can let a Task be garbage-collected before it
+# ever runs a single iteration (no other strong reference exists once the HTTP
+# handler coroutine returns) — this set keeps every spawned task alive until it
+# completes, then self-removes via the done callback.
+_playback_tasks: set = set()
+
+
+def _spawn_playback_task(coro):
+    task = asyncio.ensure_future(coro)
+    _playback_tasks.add(task)
+    task.add_done_callback(_playback_tasks.discard)
+    return task
 
 # Files received via FTP STOR
 _received_files: list[dict] = []
@@ -417,12 +654,22 @@ async def _auto_restart_server(delay: float = 5.0) -> None:
     log.warning("Auto-restart in %.0fs — all devices in register loop "
                 "(uptime=%.0fs)", delay, uptime)
     await asyncio.sleep(delay)
+    # os.execv() below wipes all in-memory state, including any playback
+    # session mid-retry (2026-07-07 investigation: a session silently vanished
+    # this way, with /api/playback/status just reporting "no session for
+    # phone" and no indication a restart — not a completed/failed session —
+    # was the cause). Log what's being discarded so that isn't a silent gap.
+    _active_sessions = {p: s for p, s in _playback_sessions.items() if not s.get("done")}
+    if _active_sessions:
+        log.warning("Auto-restart is discarding %d in-progress playback session(s): %s",
+                    len(_active_sessions), _active_sessions)
     log.warning("Auto-restart: exec %s %s", sys.executable, " ".join(sys.argv))
     os.execv(sys.executable, [sys.executable] + sys.argv)
 
 # Set in main()
 _ftp_srv: FTPServer | None = None
 _recordings_dir: Path = Path("./recordings")
+_raw_capture_dir: Path = Path("./recordings/raw_capture")
 
 # Track when 0x9206 was last sent per device — rate-limit to once per 10 minutes
 # so the device has time to stage and upload files between commands.
@@ -627,6 +874,9 @@ class FTPJt808Connection(JT808Connection):
 
     async def _request_stream(self, channel: int = 1):
         """Rate-limited override — suppress 0x9101 storms from main.py disconnect handler."""
+        if time.monotonic() < _playback_isolation.get((self.phone, channel), 0):
+            log.debug("_request_stream ch%d suppressed — playback isolation active → %s", channel, self.phone)
+            return
         now = time.time()
         ts_key = f"_req_ts_{channel}"
         if now - getattr(self, ts_key, 0) < self._REQ_STREAM_INTERVAL:
@@ -718,6 +968,9 @@ class FTPJt808Connection(JT808Connection):
         # after auth; commands later in the burst may not arrive before the RST).
         from jt808 import build_av_request
         for ch in range(1, _NUM_CAMERAS + 1):
+            if time.monotonic() < _playback_isolation.get((self.phone, ch), 0):
+                log.debug("KN6204 burst: ch%d live-view request skipped — playback isolation active", ch)
+                continue
             buf += build_av_request(
                 phone=self.phone, serial=self._next_serial(),
                 channel=ch, av_type=0, stream_type=0,
@@ -767,44 +1020,32 @@ class FTPJt808Connection(JT808Connection):
         else:
             log.debug("RecSet already sent for %s — skipping", self.phone)
 
-        # 0x9205 recording list query — every connect; broad range to list everything.
-        # channel=0: all channels; resource_type=0: audio+video (most permissive).
-        # Previously used channel=0xFF and resource_type=3 but device returned 0 results.
-        q_start = datetime(2000, 1, 1)
-        q_end   = datetime(2099, 12, 31, 23, 59, 59)
-        serial_9205 = self._next_serial()
-        buf += build_query_av_resource(
-            self.phone, serial_9205, channel=0,
-            start_time=q_start, end_time=q_end, resource_type=0, is_2019=self._is_2019,
-        )
-        log.info("0x9205 queued in burst for %s  serial=%d  (expect 0x1205 resp_serial=%d)",
-                 self.phone, serial_9205, serial_9205)
-
-        # 0x9206 upload trigger — rate-limited to once per 10 minutes so the device
-        # has time to stage and upload files before the next command resets its queue.
-        import time as _time
-        _now = _time.monotonic()
-        _last = _last_9206.get(self.phone, 0)
-        if _now - _last >= _9206_INTERVAL:
-            _last_9206[self.phone] = _now
-            _ist_now     = datetime.utcnow() + timedelta(hours=5, minutes=30)
-            _ist_today   = _ist_now.date()
-            upload_start = datetime(_ist_today.year, _ist_today.month, _ist_today.day) - timedelta(days=5)
-            upload_end   = datetime(_ist_today.year, _ist_today.month, _ist_today.day) + timedelta(days=1)
-            buf += build_file_upload_cmd(
-                self.phone, self._next_serial(),
-                ftp_host=_ftp_srv.server_ip, ftp_port=_ftp_srv.port,
-                ftp_user=_ftp_srv.username, ftp_pass=_ftp_srv.password,
-                upload_path="/", channel=0xFF,
-                start_time=upload_start, end_time=upload_end,
-                alarm_sign=0, resource_type=3, stream_type=0xFF, storage=0xFF, conditions=0b111,
+        # Auto-capture: 0x9205/0x9206 never returned a successful response on
+        # this firmware (2026-07-03 investigation) and were being sent on
+        # every single connection for no benefit — removed. Replaced with an
+        # opportunistic 0x9201 "grab the last few minutes" request instead,
+        # which is the mechanism actually proven to retrieve real SD-card
+        # footage. Dialed back from "every channel every burst" (competed with
+        # live-view connections for the same channel, worsening churn) to one
+        # channel per auth cycle, rotating — still covers every channel over
+        # many short-lived connections, just spread out instead of concentrated.
+        _ac_ch = next_auto_capture_channel(self.phone, _NUM_CAMERAS)
+        if time.monotonic() < _playback_isolation.get((self.phone, _ac_ch), 0):
+            # A manual/explicit playback session already owns this channel —
+            # firing our own opportunistic request at the same channel would
+            # evict it mid-transfer (both are 0x9201 targeting the same
+            # channel key) and neither ever accumulates enough frames to
+            # produce a file. Skip this round; the rotation picks it up again
+            # once the explicit session is done.
+            log.debug("Auto-capture skipped for %s ch%d — playback isolation active", self.phone, _ac_ch)
+        else:
+            buf += build_auto_capture_cmd(
+                self.phone, self._next_serial(), channel=_ac_ch,
+                server_ip=self.server_ip, jt1078_port=self.jt1078_port,
                 is_2019=self._is_2019,
             )
-            log.info("0x9206 upload window: 5-day IST window (%s → %s) for %s",
-                     upload_start.strftime("%H:%M"), upload_end.strftime("%H:%M"), self.phone)
-        else:
-            log.debug("0x9206 skipped (rate-limit: %.0fs since last send)  for %s",
-                      _now - _last, self.phone)
+            log.info("Auto-capture 0x9201 queued in burst for %s (last %dm, ch%d)",
+                     self.phone, _AUTO_CAPTURE_LOOKBACK_MIN, _ac_ch)
 
         # Flush any queued commands (e.g. 0x9201 historical playback)
         queued = _queued_cmds.pop(self.phone, [])
@@ -870,6 +1111,9 @@ class FTPJt808Connection(JT808Connection):
         # after auth.  Commands later in the burst may not arrive before the RST.
         _n5_num_ch = _DEVICE_NUM_CAMERAS.get(self.phone, _NUM_CAMERAS)
         for ch in range(1, _n5_num_ch + 1):
+            if time.monotonic() < _playback_isolation.get((self.phone, ch), 0):
+                log.debug("N5 burst: ch%d live-view request skipped — playback isolation active", ch)
+                continue
             buf += build_av_request(
                 phone=self.phone,
                 serial=self._next_serial(),
@@ -922,42 +1166,25 @@ class FTPJt808Connection(JT808Connection):
             log.info("N5 RecSet + 5 post-reboot brief-connect cycles armed for %s (key=%s)",
                      self.phone, _key)
 
-        # 0x9205 — resource list query; placed after 0x9101 now.
-        # channel=0: all channels; resource_type=0: audio+video (most permissive).
-        serial_9205 = self._next_serial()
-        q_start = datetime(2000, 1, 1)
-        q_end   = datetime(2099, 12, 31, 23, 59, 59)
-        buf += build_query_av_resource(
-            self.phone, serial_9205, channel=0,
-            start_time=q_start, end_time=q_end, resource_type=0, is_2019=self._is_2019,
-        )
-        log.info("N5 0x9205 queued  serial=%d  (expect 0x1205 resp_serial=%d)",
-                 serial_9205, serial_9205)
-
-        if _ftp_srv:
-            import time as _time
-            _now = _time.monotonic()
-            _last = _last_9206.get(self.phone, 0)
-            if _now - _last >= _9206_INTERVAL:
-                _last_9206[self.phone] = _now
-                _ist_now     = datetime.utcnow() + timedelta(hours=5, minutes=30)
-                _ist_today   = _ist_now.date()
-                upload_start = datetime(_ist_today.year, _ist_today.month, _ist_today.day) - timedelta(days=5)
-                upload_end   = datetime(_ist_today.year, _ist_today.month, _ist_today.day) + timedelta(days=1)
-                buf += build_file_upload_cmd(
-                    self.phone, self._next_serial(),
-                    ftp_host=_ftp_srv.server_ip, ftp_port=_ftp_srv.port,
-                    ftp_user=_ftp_srv.username, ftp_pass=_ftp_srv.password,
-                    upload_path="/", channel=0xFF,
-                    start_time=upload_start, end_time=upload_end,
-                    alarm_sign=0, resource_type=3, stream_type=0xFF, storage=0xFF, conditions=0b111,
-                    is_2019=self._is_2019,
-                )
-                log.info("N5 0x9206 upload window: 5-day IST window (%s → %s) for %s",
-                         upload_start.strftime("%H:%M"), upload_end.strftime("%H:%M"), self.phone)
-            else:
-                log.debug("N5 0x9206 skipped (rate-limit: %.0fs since last send)  for %s",
-                          _now - _last, self.phone)
+        # Auto-capture: 0x9205/0x9206 never returned a successful response on
+        # this firmware (2026-07-03 investigation) — removed. Replaced with an
+        # opportunistic 0x9201 "grab the last few minutes" request, the
+        # mechanism actually proven to retrieve real SD-card footage. Dialed
+        # back from "every channel every burst" (competed with live-view
+        # connections for the same channel, worsening churn) to one channel
+        # per auth cycle, rotating — still covers every channel over many
+        # short-lived connections, just spread out instead of concentrated.
+        _ac_ch = next_auto_capture_channel(self.phone, _n5_num_ch)
+        if time.monotonic() < _playback_isolation.get((self.phone, _ac_ch), 0):
+            log.debug("Auto-capture skipped for %s ch%d — playback isolation active", self.phone, _ac_ch)
+        else:
+            buf += build_auto_capture_cmd(
+                self.phone, self._next_serial(), channel=_ac_ch,
+                server_ip=self.server_ip, jt1078_port=self.jt1078_port,
+                is_2019=self._is_2019,
+            )
+            log.info("Auto-capture 0x9201 queued in N5 burst for %s (last %dm, ch%d)",
+                     self.phone, _AUTO_CAPTURE_LOOKBACK_MIN, _ac_ch)
         # Flush any queued commands (e.g. 0x9201 historical playback)
         queued = _queued_cmds.pop(self.phone, [])
         for qcmd in queued:
@@ -1073,14 +1300,14 @@ class FTPJt808Connection(JT808Connection):
             ftp_user=_ftp_srv.username,
             ftp_pass=_ftp_srv.password,
             upload_path="/",
-            channel=0xFF,
+            channel=0,
             start_time=start,
             end_time=end,
             alarm_sign=0,
             resource_type=0,
-            stream_type=0xFF,
-            storage=0xFF,
-            conditions=0b111,
+            stream_type=0,
+            storage=0,
+            conditions=0x07,
             is_2019=self._is_2019,
         )
         await self._send(cmd)
@@ -1160,8 +1387,9 @@ class FTPJt808Connection(JT808Connection):
             log.warning("0x1205 parse failed from %s body=%s", hdr.phone, body.hex())
             return
 
-        log.info("AV resource list from %s: resp_serial=%d total=%d resources=%d",
-                 hdr.phone, result.resp_serial, result.total, len(result.resources))
+        exp_ctx = _9205_experiment_map.pop(result.resp_serial, None)
+        log.info("AV resource list from %s: resp_serial=%d total=%d resources=%d experiment=%s",
+                 hdr.phone, result.resp_serial, result.total, len(result.resources), exp_ctx)
         for r in result.resources:
             log.info("  ch=%d  %s → %s  size=%d B  type=%d",
                      r.channel, r.start_time, r.end_time, r.file_size, r.res_type)
@@ -1191,8 +1419,9 @@ class FTPJt808Connection(JT808Connection):
         resp_serial, success = parsed
         raw_result = body[2] if len(body) > 2 else -1
         status = "success" if success else "failed"
-        log.info("0x1206 phone=%s serial=%d result=%d(%s)",
-                 hdr.phone, resp_serial, raw_result, status)
+        req_ctx = _upload_status.get(resp_serial)
+        log.info("0x1206 RX phone=%s serial=%d result=%d(%s) matched_request=%s",
+                 hdr.phone, resp_serial, raw_result, status, req_ctx)
         if resp_serial in _upload_status:
             _upload_status[resp_serial].update(status=status, done=True, end=time.time())
 
@@ -1755,20 +1984,32 @@ async def http_handler(reader: asyncio.StreamReader, writer: asyncio.StreamWrite
             json_ok({"count": len(result), "videos": result})
 
         elif path.startswith("/api/video/"):
-            # accepts  /api/video/<phone>/YYYYMMDD/filename.mp4
+            # accepts  /api/video/<phone>/YYYYMMDD/filename.(mp4|265|264)
+            # .265/.264 = untouched raw elementary stream, saved alongside the
+            # re-encoded MP4 (see recorder.py) — for pulling down to inspect
+            # the original bytes directly, bypassing our own re-encode step.
             rel = path[len("/api/video/"):]
             parts = [p for p in rel.split("/") if p]
+            _content_types = {
+                ".mp4": "video/mp4",
+                ".265": "application/octet-stream",
+                ".264": "application/octet-stream",
+            }
             if len(parts) > 3 or ".." in rel:
                 json_err("invalid path", "400 Bad Request")
             else:
-                target = _recordings_dir / rel
-                if not target.exists() or target.suffix != ".mp4":
+                # Files actually live under recordings/raw_capture/<phone>/<date>/,
+                # one level deeper than this endpoint's <phone>/<date>/<file> URLs
+                # — this was missing before, so every download 404'd regardless
+                # of the file existing.
+                target = _recordings_dir / "raw_capture" / rel
+                if not target.exists() or target.suffix not in _content_types:
                     respond("404 Not Found", "text/plain", b"Not found")
                 else:
                     size = target.stat().st_size
                     writer.write((
                         f"HTTP/1.1 200 OK\r\n"
-                        f"Content-Type: video/mp4\r\n"
+                        f"Content-Type: {_content_types[target.suffix]}\r\n"
                         f"Content-Length: {size}\r\n"
                         f"Content-Disposition: attachment; filename=\"{parts[-1]}\"\r\n"
                         f"Access-Control-Allow-Origin: *\r\n\r\n"
@@ -1805,6 +2046,7 @@ async def http_handler(reader: asyncio.StreamReader, writer: asyncio.StreamWrite
             res_type = int(qs.get("res_type",    ["3"])[0])  # 3=audio OR video (any recording)
             stream_t = int(qs.get("stream_type", ["0"])[0])
             mem_t    = int(qs.get("mem_type",    ["0"])[0])
+            force    = qs.get("force", ["0"])[0] == "1"
 
             if not phone:
                 json_err("phone required")
@@ -1831,7 +2073,7 @@ async def http_handler(reader: asyncio.StreamReader, writer: asyncio.StreamWrite
                 cached = _last_file_list.get(phone)
                 cache_age = (time.time() - cached[0]) if cached else float("inf")
 
-                if cached and cache_age < 120:
+                if cached and cache_age < 120 and not force:
                     # Fresh cache — return immediately
                     resp_data = _make_response(cached[1])
                     resp_data["cached"] = True
@@ -1905,7 +2147,7 @@ async def http_handler(reader: asyncio.StreamReader, writer: asyncio.StreamWrite
                 json_err("invalid JSON body")
             else:
                 phone    = req.get("phone", "")
-                ch       = int(req.get("channel", 0xFF))  # 0xFF = all channels
+                ch       = int(req.get("channel", 0))  # 0 = all channels (per 0x9205 finding; spec has no wildcard)
                 start_s  = req.get("start", "")
                 end_s    = req.get("end", "")
                 # Optional overrides for testing different FTP endpoints
@@ -1914,6 +2156,12 @@ async def http_handler(reader: asyncio.StreamReader, writer: asyncio.StreamWrite
                 ftp_user = req.get("ftp_user", _ftp_srv.username if _ftp_srv else "dvr")
                 ftp_pass = req.get("ftp_pass", _ftp_srv.password if _ftp_srv else "dvr123")
                 ftp_path = req.get("ftp_path", f"/{phone}/")
+                # Experimentation overrides (default to spec-legal values)
+                res_type   = int(req.get("resource_type", 0))
+                stream_t   = int(req.get("stream_type", 0))
+                storage_t  = int(req.get("storage", 0))
+                conditions = int(req.get("conditions", 0x07))
+                alarm_sign = int(req.get("alarm_sign", 0))
 
                 if not phone or phone not in active_jt808:
                     json_err("device not connected")
@@ -1938,8 +2186,11 @@ async def http_handler(reader: asyncio.StreamReader, writer: asyncio.StreamWrite
                             "start":  time.time(),
                             "end":    None,
                         }
-                        log.info("0x9206 TX phone=%s serial=%d ch=%d %s→%s ftp=%s:%d",
-                                 phone, serial, ch, start_dt, end_dt, ftp_host, ftp_port)
+                        _upload_status[serial].update(
+                            channel=ch, resource_type=res_type, stream_type=stream_t,
+                            storage=storage_t, conditions=conditions,
+                            start_req=start_s, end_req=end_s,
+                        )
                         cmd = build_file_upload_cmd(
                             phone=phone, serial=serial,
                             ftp_host=ftp_host,
@@ -1949,7 +2200,11 @@ async def http_handler(reader: asyncio.StreamReader, writer: asyncio.StreamWrite
                             upload_path=ftp_path,
                             channel=ch,
                             start_time=start_dt, end_time=end_dt,
-                            conditions=0xFF,    # allow over any network
+                            alarm_sign=alarm_sign,
+                            resource_type=res_type,
+                            stream_type=stream_t,
+                            storage=storage_t,
+                            conditions=conditions,
                             is_2019=conn._is_2019,
                         )
                         await conn._send(cmd)
@@ -2108,6 +2363,13 @@ async def http_handler(reader: asyncio.StreamReader, writer: asyncio.StreamWrite
                     except ValueError as e:
                         json_err(f"bad datetime: {e}")
                     else:
+                      if time.monotonic() < _playback_isolation.get((phone, channel), 0):
+                        # A retry/finalize task is already running for this channel —
+                        # calling this endpoint again (e.g. polling while the device is
+                        # offline) must NOT spawn a duplicate task or reset the recorder.
+                        json_ok({"status": "already_running",
+                                 "message": "a playback session for this phone/channel is already active"})
+                      else:
                         # Build the command bytes (we need server_ip and jt1078_port)
                         conn = active_jt808.get(phone)
                         srv_ip   = conn.server_ip  if conn else _ftp_srv.server_ip if _ftp_srv else ""
@@ -2127,6 +2389,22 @@ async def http_handler(reader: asyncio.StreamReader, writer: asyncio.StreamWrite
                             is_2019=is_2019,
                         )
 
+                        # Suppress live-view re-requests for this channel for the
+                        # duration of the clip + retry buffer, so the recorder isn't
+                        # fed a mix of live and historical frames.
+                        _RETRY_BUFFER_S = 60
+                        clip_seconds = max((end_dt - start_dt).total_seconds(), 0)
+                        deadline = time.monotonic() + clip_seconds + _RETRY_BUFFER_S
+                        _playback_isolation[(phone, channel)] = deadline
+
+                        # Reset any existing recorder for this channel so the new
+                        # file only contains frames from this playback session
+                        # (old file, if any, is finalized in the background).
+                        mgr = device_streams.get(phone)
+                        if mgr is not None and hasattr(mgr, "_raw") and channel in mgr._raw:
+                            old_rec = mgr._raw.pop(channel)
+                            _spawn_playback_task(old_rec.stop())
+
                         if conn:
                             # Device currently connected — send immediately
                             try:
@@ -2137,16 +2415,23 @@ async def http_handler(reader: asyncio.StreamReader, writer: asyncio.StreamWrite
                         if not conn:
                             # Device offline — queue for next authentication
                             _queued_cmds.setdefault(phone, []).append(cmd)
-                            _playback_sessions[phone] = {"serial": serial, "channel": channel}
+                            _playback_sessions[phone] = {"serial": serial, "channel": channel, "done": False, "file": None}
                             log.info("0x9201 queued for next auth: phone=%s ch=%d %s→%s",
                                      phone, channel, start_dt, end_dt)
+                            _spawn_playback_task(
+                                _playback_retry_and_finalize(phone, channel, start_dt, end_dt, deadline)
+                            )
                             json_ok({"serial": serial, "status": "queued",
                                      "message": "device offline — command queued for next connection (~45s)"})
                         else:
-                            _playback_sessions[phone] = {"serial": serial, "channel": channel}
+                            _playback_sessions[phone] = {"serial": serial, "channel": channel, "done": False, "file": None}
                             log.info("0x9201 TX phone=%s serial=%d ch=%d %s→%s",
                                      phone, serial, channel, start_dt, end_dt)
-                            json_ok({"serial": serial, "status": "playback_started"})
+                            _spawn_playback_task(
+                                _playback_retry_and_finalize(phone, channel, start_dt, end_dt, deadline)
+                            )
+                            json_ok({"serial": serial, "status": "playback_started",
+                                     "isolation_seconds": clip_seconds + _RETRY_BUFFER_S})
 
         # ── Terminal restart (0x8105 command word 0x74) ───────────────────────
         elif path == "/api/restart" and method == "POST":
@@ -2178,6 +2463,12 @@ async def http_handler(reader: asyncio.StreamReader, writer: asyncio.StreamWrite
                         log.info("0x8105 restart queued for %s (device offline)", phone)
                         json_ok({"status": "queued", "message": "device offline — restart queued for next connection (~45s)"})
 
+        # ── Playback session status (done flag + resulting file path) ─────────
+        elif path == "/api/playback/status":
+            phone = qs.get("phone", [""])[0]
+            sess = _playback_sessions.get(phone)
+            json_ok(sess if sess is not None else {"error": "no session for phone"})
+
         # ── Stop 0x9202 historical playback ───────────────────────────────────
         elif path == "/api/playback/stop" and method == "POST":
             try:
@@ -2196,7 +2487,9 @@ async def http_handler(reader: asyncio.StreamReader, writer: asyncio.StreamWrite
                         is_2019=conn._is_2019,
                     )
                     await conn._send(cmd)
-                    _playback_sessions.pop(phone, None)
+                    sess = _playback_sessions.pop(phone, None)
+                    if sess is not None:
+                        _playback_isolation.pop((phone, sess.get("channel")), None)
                     log.info("0x9202 stop TX phone=%s resp_serial=%d", phone, serial_n)
                     json_ok({"status": "stop_sent"})
 
@@ -2285,7 +2578,7 @@ def _install_jt1078_keepalive():
 # ─────────────────────────────────────────────────────────────────────────────
 
 async def main():
-    global _ftp_srv, _recordings_dir
+    global _ftp_srv, _recordings_dir, _raw_capture_dir
 
     parser = argparse.ArgumentParser(
         description="N9 Dashcam Server — JT808/JT1078/HTTP + FTP SD card retrieval"
@@ -2315,6 +2608,14 @@ async def main():
 
     _recordings_dir = Path(args.rec_dir).resolve()
     _recordings_dir.mkdir(parents=True, exist_ok=True)
+
+    # EXPERIMENT 2026-07-03: wire raw-channel MP4 recording into every JT1078
+    # connection (live AND 0x9201-triggered playback) so we can verify whether
+    # historical playback actually delivers historical content.
+    _raw_capture_dir = _recordings_dir / "raw_capture"
+    _raw_capture_dir.mkdir(parents=True, exist_ok=True)
+    global get_device_streams
+    get_device_streams = patch_get_device_streams_live_triggered(_raw_capture_dir)
 
     _load_dvr_configured()
     _install_jt1078_keepalive()

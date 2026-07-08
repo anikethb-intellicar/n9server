@@ -557,8 +557,23 @@ class JT1078Connection:
                 return
         if mgr is None:
             return
+        if pkt.is_video:
+            # Reassemble FIRST_FRAG/MIDDLE_FRAG/LAST_FRAG sequences before handing
+            # to write_frame. Previously every fragment's raw payload was forwarded
+            # individually — harmless while a fragment run completes normally
+            # (bytes land in the pipe in the same order either way), but if this
+            # channel gets evicted by a new connection mid-run, the incomplete
+            # fragment is now dropped instead of leaving a truncated NAL in the
+            # recorder's ffmpeg stdin pipe immediately followed by the next
+            # connection's fresh keyframe bytes — which is what produced the
+            # half-corrupted ("clean top, pink-smeared bottom") frames.
+            frame = self._assembler(pkt.channel).feed(pkt)
+            if frame is None:
+                return
+        else:
+            frame = pkt.payload
         # Use the channel number embedded in the packet — never guess or assign it
-        await mgr.write_frame(pkt.channel, pkt.payload, codec=pkt.codec)
+        await mgr.write_frame(pkt.channel, frame, codec=pkt.codec)
 
 
 # ─────────────────────────────────────────────────────────────────────────────

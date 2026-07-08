@@ -15,6 +15,7 @@ can cross the midnight boundary without any strftime_mkdir support.
 import asyncio
 import datetime as dt
 import logging
+import time
 from pathlib import Path
 
 from hls import StreamManager
@@ -52,6 +53,9 @@ class RawChannelRecorder:
         self._proc    = None
         self._started = False
         self._pre_buf = bytearray()
+        self._keyframe_confirmed = False
+        self._raw_fh          = None   # file handle for the untouched elementary stream
+        self._raw_opened_mono = 0.0
 
     @property
     def is_recording(self) -> bool:
@@ -63,9 +67,21 @@ class RawChannelRecorder:
             if not _has_keyframe(bytes(self._pre_buf), self._codec):
                 if len(self._pre_buf) > _PRE_BUF_MAX:
                     self._pre_buf.clear()
+                    self._keyframe_confirmed = False
+                return
+            if not self._keyframe_confirmed:
+                # A VPS/SPS marker showing up here doesn't guarantee the
+                # keyframe's own slice data wasn't truncated by a connection
+                # cutoff mid-transmission — that looks identical from here,
+                # and starting from it produces a half-corrupted first frame.
+                # Wait for one more frame to arrive before trusting it: if the
+                # connection survives long enough to deliver it, the keyframe
+                # was real; if not, we never start from a truncated one.
+                self._keyframe_confirmed = True
                 return
             initial = bytes(self._pre_buf)
             self._pre_buf.clear()
+            self._keyframe_confirmed = False
             await self._start_proc(initial)
             return
 
@@ -77,6 +93,39 @@ class RawChannelRecorder:
                             self.phone, self.channel)
                 self._started = False
                 self._pre_buf.clear()
+                self._keyframe_confirmed = False
+            self._write_raw(frame)
+            if time.monotonic() - self._raw_opened_mono > SEGMENT_SECONDS:
+                self._rotate_raw()
+
+    def _raw_pattern_path(self) -> Path:
+        today    = dt.date.today()
+        base_dir = self._dir / self.phone / today.strftime("%Y%m%d")
+        base_dir.mkdir(parents=True, exist_ok=True)
+        ext = "265" if self._codec in ("h265", "hevc") else "264"
+        ts  = dt.datetime.now().strftime("%H%M%S")
+        return base_dir / f"raw_ch{self.channel}_{ts}.{ext}"
+
+    def _write_raw(self, data: bytes):
+        # Untouched copy of exactly what arrived over JT1078, saved alongside
+        # the re-encoded MP4 — lets a corrupted-looking recording be checked
+        # against the original bytes to tell whether the corruption came from
+        # the device/connection or from our own decode+re-encode step.
+        try:
+            if self._raw_fh is None:
+                self._raw_fh = open(self._raw_pattern_path(), "wb")
+                self._raw_opened_mono = time.monotonic()
+            self._raw_fh.write(data)
+        except OSError:
+            log.warning("Raw file write failed: phone=%s ch=%d", self.phone, self.channel)
+
+    def _rotate_raw(self):
+        if self._raw_fh is not None:
+            try:
+                self._raw_fh.close()
+            except Exception:
+                pass
+            self._raw_fh = None
 
     async def _start_proc(self, initial_data: bytes):
         # Pre-create  recordings/<phone>/YYYYMMDD/  for today + next 3 days
@@ -118,6 +167,7 @@ class RawChannelRecorder:
 
         if initial_data:
             self._proc.stdin.write(initial_data)
+            self._write_raw(initial_data)
 
     async def _drain_stderr(self):
         if not (self._proc and self._proc.stderr):
@@ -146,6 +196,7 @@ class RawChannelRecorder:
                     self._proc.kill()
                 except Exception:
                     pass
+        self._rotate_raw()
         log.info("Recording stopped: phone=%s ch=%d", self.phone, self.channel)
 
 
@@ -170,6 +221,22 @@ class RecordingStreamManager(StreamManager):
                 self._phone, channel, self._recordings_dir, codec
             )
         await self._raw[channel].write(frame)
+
+    async def soft_reset(self, channel: int):
+        await super().soft_reset(channel)
+        # A new JT1078 connection just claimed this channel (main.py evicts the
+        # old owner). Confirmed by direct comparison of a raw .265 dump against
+        # its re-encoded MP4 (2026-07-07): the raw bytes decode perfectly clean,
+        # but the MP4 shows corruption — because the raw recorder's ffmpeg
+        # process runs continuously across many independent connections/encoder
+        # sessions for the same channel, splicing them into one ongoing decode
+        # context. Even well-formed, complete data from a brand new session can
+        # produce artifacts when appended mid-stream to an already-running
+        # decoder. Finalize the current recorder now so the new connection
+        # starts its own fresh ffmpeg process instead of being spliced in.
+        rec = self._raw.pop(channel, None)
+        if rec is not None:
+            await rec.stop()
 
     async def stop_all(self):
         await super().stop_all()
